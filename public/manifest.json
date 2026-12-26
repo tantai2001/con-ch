@@ -1,0 +1,18 @@
+{
+  "name": "Pepe Quest — Chiến Từng Phút",
+  "short_name": "Pepe Quest",
+  "description": "App quản lý lịch trong ngày phong cách Meme Arcade cùng ếch Pepe nhắc việc.",
+  "start_url": ".",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#14141F",
+  "theme_color": "#FFE600",
+  "icons": [
+    {
+      "src": "pepe/pepe-win.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}

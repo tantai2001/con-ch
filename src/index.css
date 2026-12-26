@@ -1,0 +1,41 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  body {
+    font-family: 'Lexend', system-ui, -apple-system, sans-serif;
+    background-color: #11111B;
+    color: #FFFFFF;
+    overscroll-behavior-y: contain;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .font-mono-timer {
+    font-family: 'JetBrains Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.arcade-box {
+  border: 3px solid #09090B;
+  box-shadow: 4px 4px 0px #09090B;
+}
+
+.arcade-box-lg {
+  border: 3px solid #09090B;
+  box-shadow: 6px 6px 0px #09090B;
+}
+
+.arcade-btn {
+  border: 2.5px solid #09090B;
+  box-shadow: 3px 3px 0px #09090B;
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+
+.arcade-btn:active {
+  transform: translate(2px, 2px);
+  box-shadow: 1px 1px 0px #09090B;
+}
