@@ -106,7 +106,7 @@ export default function SyncModal({
                   : syncStatus === 'ok'
                   ? 'Đã đồng bộ ✓'
                   : syncStatus === 'no_kv'
-                  ? 'Chưa gắn SYNC_KV trên Cloudflare'
+                  ? 'Đang chờ kích hoạt bộ nhớ Cloud'
                   : 'Lỗi kết nối'}
               </span>
               <div className="flex items-center gap-1.5">
@@ -128,9 +128,9 @@ export default function SyncModal({
             </div>
           )}
 
-          {syncError === 'NO_KV' && (
+          {(syncError === 'NO_KV' || syncError === 'NO_STORAGE') && (
             <div className="rounded-lg bg-[#FF9F1C]/15 border border-[#FF9F1C] p-2 text-[11px] text-[#FF9F1C] font-semibold">
-              Trên Cloudflare Workers &gt; <b>Settings</b> &gt; <b>Bindings</b>, bro thêm 1 KV Namespace tên <code>SYNC_KV</code> rồi deploy lại là tự sync ngay!
+              Server sync đang cập nhật, bro đợi 1 phút rồi bấm <b>Sync</b> lại nhé!
             </div>
           )}
         </form>

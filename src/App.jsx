@@ -30,10 +30,33 @@ import SyncModal from './components/SyncModal';
 
 const STORAGE_KEY = 'pepe_quest_state_v2';
 const SYNC_ROOM_KEY = 'pepe_quest_sync_room';
+const DEFAULT_SYNC_ROOM = 'tantai2001';
 const SYNC_API_URL =
   typeof window !== 'undefined' && window.location.hostname.endsWith('workers.dev')
     ? '/api/sync'
     : 'https://con-ch.phamttai2001.workers.dev/api/sync';
+
+function hasMeaningfulData(s) {
+  if (!s) return false;
+  const tasks = Array.isArray(s.tasks) ? s.tasks : [];
+  const hasCarryover = tasks.some((t) => (t.carryoverSeconds || 0) > 0);
+  const hasProgress = tasks.some(
+    (t) => t.status !== 'todo' || (t.extraSeconds || 0) > 0 || t.remainingSeconds < t.durationMinutes * 60
+  );
+  const hasAdhoc = tasks.some((t) => t.kind === 'adhoc');
+  const hasHistory = Object.keys(s.history || {}).length > 0;
+  const hasPassion = Object.keys(s.passionStats || {}).length > 0;
+  return hasCarryover || hasProgress || hasAdhoc || hasHistory || hasPassion;
+}
+
+function getTimeUntilMidnightLabel(nowMs = Date.now()) {
+  const now = new Date(nowMs);
+  const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+  const diffMins = Math.max(0, Math.ceil((midnight.getTime() - nowMs) / 60000));
+  const h = Math.floor(diffMins / 60);
+  const m = diffMins % 60;
+  return `${h}g ${String(m).padStart(2, '0')}p`;
+}
 
 // Local calendar day rolls over at 00:00 midnight
 function getLogicalDateKey(date = new Date()) {
@@ -281,7 +304,7 @@ function loadInitialState() {
     passionStats: {},
     adhocLog: [],
     soundEnabled: true,
-    updatedAt: Date.now(),
+    updatedAt: 0,
   };
 }
 
@@ -300,12 +323,17 @@ export default function App() {
   const [quickAdhocTitle, setQuickAdhocTitle] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [syncModalOpen, setSyncModalOpen] = useState(false);
-  const [syncRoom, setSyncRoom] = useState(() => localStorage.getItem(SYNC_ROOM_KEY) || '');
+  const [syncRoom, setSyncRoom] = useState(() => {
+    const saved = localStorage.getItem(SYNC_ROOM_KEY);
+    if (saved === '__off__') return '';
+    return saved || DEFAULT_SYNC_ROOM;
+  });
   const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'ok' | 'no_kv' | 'error'
   const [syncError, setSyncError] = useState('');
 
   const wakeLockRef = useRef(null);
   const winTimeoutRef = useRef(null);
+  const isFirstMountRef = useRef(true);
   const skipNextPushRef = useRef(false);
   const pushTimeoutRef = useRef(null);
   const stateRef = useRef(state);
@@ -327,7 +355,7 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok || !json.ok) {
-        setSyncStatus(json.error === 'NO_KV' ? 'no_kv' : 'error');
+        setSyncStatus(json.error === 'NO_KV' || json.error === 'NO_STORAGE' ? 'no_kv' : 'error');
         setSyncError(json.error || 'SYNC_FAILED');
         return;
       }
@@ -346,21 +374,34 @@ export default function App() {
       const res = await fetch(`${SYNC_API_URL}?room=${encodeURIComponent(room)}`);
       const json = await res.json();
       if (!res.ok || !json.ok) {
-        setSyncStatus(json.error === 'NO_KV' ? 'no_kv' : 'error');
+        setSyncStatus(json.error === 'NO_KV' || json.error === 'NO_STORAGE' ? 'no_kv' : 'error');
         setSyncError(json.error || 'SYNC_FAILED');
         return;
       }
       const remote = json.data;
       const localNow = stateRef.current;
-      if (remote && (!localNow.updatedAt || (remote.updatedAt || 0) > localNow.updatedAt)) {
+      const localHasData = hasMeaningfulData(localNow);
+      const remoteHasData = hasMeaningfulData(remote);
+
+      const shouldPullRemote =
+        remote &&
+        ((!localHasData && remoteHasData) ||
+          ((remoteHasData || !localHasData) && (remote.updatedAt || 0) > (localNow.updatedAt || 0)));
+
+      if (shouldPullRemote) {
         skipNextPushRef.current = true;
         const normalized = normalizeIncomingState(remote);
         setState(normalized);
         setSoundEnabled(normalized.soundEnabled);
         setSyncStatus('ok');
         setSyncError('');
-      } else if (pushIfEmptyOrNewer && (!remote || (localNow.updatedAt || 0) > (remote.updatedAt || 0))) {
-        await pushStateToCloud(room, { ...localNow, soundEnabled });
+      } else if (
+        pushIfEmptyOrNewer &&
+        localHasData &&
+        (!remote || !remoteHasData || (localNow.updatedAt || 0) > (remote.updatedAt || 0))
+      ) {
+        const ts = localNow.updatedAt || Date.now();
+        await pushStateToCloud(room, { ...localNow, soundEnabled, updatedAt: ts });
       } else {
         setSyncStatus('ok');
         setSyncError('');
@@ -373,6 +414,18 @@ export default function App() {
 
   // Persist to localStorage & debounced cloud push
   useEffect(() => {
+    if (isFirstMountRef.current) {
+      isFirstMountRef.current = false;
+      try {
+        if (hasMeaningfulData(state)) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, soundEnabled }));
+        }
+      } catch {
+        // Ignore quota errors
+      }
+      return;
+    }
+
     const nextUpdatedAt = skipNextPushRef.current ? state.updatedAt || Date.now() : Date.now();
     const payload = { ...state, soundEnabled, updatedAt: nextUpdatedAt };
     try {
@@ -394,7 +447,7 @@ export default function App() {
     }
   }, [state, soundEnabled, syncRoom]);
 
-  // Initial pull & periodic 20s sync when tab is visible
+  // Initial pull & periodic 15s sync when tab is visible
   useEffect(() => {
     if (!syncRoom) return;
     pullStateFromCloud(syncRoom, true);
@@ -402,7 +455,7 @@ export default function App() {
       if (document.visibilityState === 'visible') {
         pullStateFromCloud(syncRoom, false);
       }
-    }, 20000);
+    }, 15000);
     return () => clearInterval(id);
   }, [syncRoom]);
 
@@ -1065,13 +1118,22 @@ export default function App() {
               onClick={() => setSyncModalOpen(true)}
               aria-label="Đồng bộ dữ liệu"
               title="Đồng bộ Điện thoại ↔ Web"
-              className={`relative p-2 rounded-xl arcade-btn cursor-pointer ${
+              className={`relative px-2 py-1.5 rounded-xl arcade-btn text-[11px] font-black flex items-center gap-1 cursor-pointer ${
                 syncRoom ? 'bg-[#38BDF8] text-black' : 'bg-[#202032] text-zinc-300'
               }`}
             >
-              <Cloud className="w-4 h-4" />
-              {syncRoom && syncStatus === 'ok' && (
-                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#4ADE80] border border-[#09090B]" />
+              <Cloud className="w-3.5 h-3.5" />
+              Sync
+              {syncRoom && (
+                <span
+                  className={`w-2 h-2 rounded-full border border-[#09090B] ${
+                    syncStatus === 'ok'
+                      ? 'bg-[#4ADE80]'
+                      : syncStatus === 'syncing'
+                      ? 'bg-[#FFE600] animate-pulse'
+                      : 'bg-[#FF5757]'
+                  }`}
+                />
               )}
             </button>
 
@@ -1148,10 +1210,15 @@ export default function App() {
                 </div>
               </div>
 
-              {totalCarryoverMinutes > 0 && (
-                <div className="rounded-xl bg-[#FF5757]/15 border-2 border-[#FF5757] px-3 py-2 text-xs font-bold text-[#FF9F1C] flex items-center justify-between">
-                  <span>⏳ Nợ hôm qua cộng dồn (qua 0h):</span>
-                  <span className="font-mono-timer font-black text-white">+{totalCarryoverMinutes} phút</span>
+              {totalCarryoverMinutes > 0 ? (
+                <div className="rounded-xl bg-[#FF5757]/15 border-2 border-[#FF5757] px-3 py-2 text-xs font-bold text-[#FF9F1C] flex items-center justify-between gap-2">
+                  <span>⏳ Nợ hôm qua cộng dồn (mốc 0h):</span>
+                  <span className="font-mono-timer font-black text-white shrink-0">+{totalCarryoverMinutes} phút</span>
+                </div>
+              ) : (
+                <div className="rounded-xl bg-[#1A1A28] border-2 border-[#09090B] px-3 py-2 text-[11px] font-bold text-zinc-300 flex items-center justify-between gap-2">
+                  <span>🕛 Mốc cộng dồn 00:00 (còn {getTimeUntilMidnightLabel(nowTick)})</span>
+                  <span className="font-mono-timer font-black text-[#4ADE80] shrink-0">Nợ: 0 phút</span>
                 </div>
               )}
 
@@ -1378,7 +1445,7 @@ export default function App() {
           pullStateFromCloud(room, true);
         }}
         onDisconnectRoom={() => {
-          localStorage.removeItem(SYNC_ROOM_KEY);
+          localStorage.setItem(SYNC_ROOM_KEY, '__off__');
           setSyncRoom('');
           setSyncStatus('idle');
           setSyncError('');

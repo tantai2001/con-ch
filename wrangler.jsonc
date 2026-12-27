@@ -1,9 +1,23 @@
 {
   "name": "con-ch",
   "main": "worker.js",
-  "compatibility_date": "2025-01-01",
+  "compatibility_date": "2025-04-01",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS"
-  }
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SYNC_DO",
+        "class_name": "SyncStore"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SyncStore"]
+    }
+  ]
 }
