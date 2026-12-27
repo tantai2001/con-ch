@@ -14,6 +14,7 @@ import {
   Gamepad2,
   Sun,
   Moon,
+  Cloud,
 } from 'lucide-react';
 import { DEFAULT_PRESETS, SHIFT_PRESETS, PEPE_MOODS } from './data/presets';
 import { arcadeSfx, bgMusic } from './utils/sound';
@@ -25,8 +26,14 @@ import StatsView from './components/StatsView';
 import PepeDJView from './components/PepeDJView';
 import PepeGamesView from './components/PepeGamesView';
 import TaskModal from './components/TaskModal';
+import SyncModal from './components/SyncModal';
 
 const STORAGE_KEY = 'pepe_quest_state_v2';
+const SYNC_ROOM_KEY = 'pepe_quest_sync_room';
+const SYNC_API_URL =
+  typeof window !== 'undefined' && window.location.hostname.endsWith('workers.dev')
+    ? '/api/sync'
+    : 'https://con-ch.phamttai2001.workers.dev/api/sync';
 
 // Local calendar day rolls over at 00:00 midnight
 function getLogicalDateKey(date = new Date()) {
@@ -207,52 +214,59 @@ function buildPassionDelta(passionStats, task, addedTotalMins, addedExtraMins) {
   };
 }
 
+function normalizeIncomingState(parsed) {
+  const todayKey = getLogicalDateKey();
+  const templates = parsed.templates?.length ? parsed.templates : DEFAULT_PRESETS;
+  const shift = parsed.shift === 'night' ? 'night' : 'day';
+  const history = parsed.history || {};
+  const passionStats = parsed.passionStats || {};
+  const adhocLog = parsed.adhocLog || [];
+  const soundEnabled = parsed.soundEnabled !== undefined ? parsed.soundEnabled : true;
+  const updatedAt = typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now();
+
+  if (parsed.dateKey === todayKey && Array.isArray(parsed.tasks)) {
+    const normalized = parsed.tasks.map((t) => ({
+      kind: t.kind || 'daily',
+      extraSeconds: 0,
+      ...t,
+    }));
+    const { updated } = reconcileElapsedOnTasks(normalized, Date.now());
+    return {
+      dateKey: todayKey,
+      shift,
+      templates,
+      tasks: updated,
+      history,
+      passionStats,
+      adhocLog,
+      soundEnabled,
+      updatedAt,
+    };
+  }
+
+  // New day (past 00:00 midnight): roll over remaining daily time & keep all adhoc tasks
+  const prevTasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+  const rolled = rolloverDayState(prevTasks, templates, parsed.dateKey, history, Date.now());
+
+  return {
+    dateKey: todayKey,
+    shift,
+    templates,
+    tasks: rolled.tasks,
+    history: rolled.history,
+    passionStats,
+    adhocLog,
+    soundEnabled,
+    updatedAt,
+  };
+}
+
 function loadInitialState() {
   const todayKey = getLogicalDateKey();
   try {
     const raw = localStorage.getItem(STORAGE_KEY) || localStorage.getItem('pepe_quest_state_v1');
     if (raw) {
-      const parsed = JSON.parse(raw);
-      const templates = parsed.templates?.length ? parsed.templates : DEFAULT_PRESETS;
-      const shift = parsed.shift === 'night' ? 'night' : 'day';
-      const history = parsed.history || {};
-      const passionStats = parsed.passionStats || {};
-      const adhocLog = parsed.adhocLog || [];
-      const soundEnabled = parsed.soundEnabled !== undefined ? parsed.soundEnabled : true;
-
-      if (parsed.dateKey === todayKey && Array.isArray(parsed.tasks)) {
-        const normalized = parsed.tasks.map((t) => ({
-          kind: t.kind || 'daily',
-          extraSeconds: 0,
-          ...t,
-        }));
-        const { updated } = reconcileElapsedOnTasks(normalized, Date.now());
-        return {
-          dateKey: todayKey,
-          shift,
-          templates,
-          tasks: updated,
-          history,
-          passionStats,
-          adhocLog,
-          soundEnabled,
-        };
-      }
-
-      // New day (past 00:00 midnight): roll over remaining daily time & keep all adhoc tasks
-      const prevTasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-      const rolled = rolloverDayState(prevTasks, templates, parsed.dateKey, history, Date.now());
-
-      return {
-        dateKey: todayKey,
-        shift,
-        templates,
-        tasks: rolled.tasks,
-        history: rolled.history,
-        passionStats,
-        adhocLog,
-        soundEnabled,
-      };
+      return normalizeIncomingState(JSON.parse(raw));
     }
   } catch {
     // Fallback
@@ -267,6 +281,7 @@ function loadInitialState() {
     passionStats: {},
     adhocLog: [],
     soundEnabled: true,
+    updatedAt: Date.now(),
   };
 }
 
@@ -284,26 +299,112 @@ export default function App() {
   const [editingTask, setEditingTask] = useState(null);
   const [quickAdhocTitle, setQuickAdhocTitle] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [syncRoom, setSyncRoom] = useState(() => localStorage.getItem(SYNC_ROOM_KEY) || '');
+  const [syncStatus, setSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'ok' | 'no_kv' | 'error'
+  const [syncError, setSyncError] = useState('');
 
   const wakeLockRef = useRef(null);
   const winTimeoutRef = useRef(null);
+  const skipNextPushRef = useRef(false);
+  const pushTimeoutRef = useRef(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   const activeTask = useMemo(
     () => state.tasks.find((t) => t.status === 'running' || t.status === 'overtime') || null,
     [state.tasks]
   );
 
-  // Persist to localStorage
-  useEffect(() => {
+  const pushStateToCloud = async (room, payload) => {
+    if (!room) return;
+    setSyncStatus('syncing');
     try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({ ...state, soundEnabled })
-      );
+      const res = await fetch(`${SYNC_API_URL}?room=${encodeURIComponent(room)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setSyncStatus(json.error === 'NO_KV' ? 'no_kv' : 'error');
+        setSyncError(json.error || 'SYNC_FAILED');
+        return;
+      }
+      setSyncStatus('ok');
+      setSyncError('');
+    } catch {
+      setSyncStatus('error');
+      setSyncError('NETWORK');
+    }
+  };
+
+  const pullStateFromCloud = async (room, pushIfEmptyOrNewer = true) => {
+    if (!room) return;
+    setSyncStatus('syncing');
+    try {
+      const res = await fetch(`${SYNC_API_URL}?room=${encodeURIComponent(room)}`);
+      const json = await res.json();
+      if (!res.ok || !json.ok) {
+        setSyncStatus(json.error === 'NO_KV' ? 'no_kv' : 'error');
+        setSyncError(json.error || 'SYNC_FAILED');
+        return;
+      }
+      const remote = json.data;
+      const localNow = stateRef.current;
+      if (remote && (!localNow.updatedAt || (remote.updatedAt || 0) > localNow.updatedAt)) {
+        skipNextPushRef.current = true;
+        const normalized = normalizeIncomingState(remote);
+        setState(normalized);
+        setSoundEnabled(normalized.soundEnabled);
+        setSyncStatus('ok');
+        setSyncError('');
+      } else if (pushIfEmptyOrNewer && (!remote || (localNow.updatedAt || 0) > (remote.updatedAt || 0))) {
+        await pushStateToCloud(room, { ...localNow, soundEnabled });
+      } else {
+        setSyncStatus('ok');
+        setSyncError('');
+      }
+    } catch {
+      setSyncStatus('error');
+      setSyncError('NETWORK');
+    }
+  };
+
+  // Persist to localStorage & debounced cloud push
+  useEffect(() => {
+    const nextUpdatedAt = skipNextPushRef.current ? state.updatedAt || Date.now() : Date.now();
+    const payload = { ...state, soundEnabled, updatedAt: nextUpdatedAt };
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore quota errors
     }
-  }, [state, soundEnabled]);
+
+    if (skipNextPushRef.current) {
+      skipNextPushRef.current = false;
+      return;
+    }
+
+    if (syncRoom) {
+      if (pushTimeoutRef.current) clearTimeout(pushTimeoutRef.current);
+      pushTimeoutRef.current = setTimeout(() => {
+        pushStateToCloud(syncRoom, payload);
+      }, 900);
+    }
+  }, [state, soundEnabled, syncRoom]);
+
+  // Initial pull & periodic 20s sync when tab is visible
+  useEffect(() => {
+    if (!syncRoom) return;
+    pullStateFromCloud(syncRoom, true);
+    const id = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        pullStateFromCloud(syncRoom, false);
+      }
+    }, 20000);
+    return () => clearInterval(id);
+  }, [syncRoom]);
 
   // Reconcile timer when returning to tab / unlocking phone
   useEffect(() => {
@@ -961,6 +1062,21 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setSyncModalOpen(true)}
+              aria-label="Đồng bộ dữ liệu"
+              title="Đồng bộ Điện thoại ↔ Web"
+              className={`relative p-2 rounded-xl arcade-btn cursor-pointer ${
+                syncRoom ? 'bg-[#38BDF8] text-black' : 'bg-[#202032] text-zinc-300'
+              }`}
+            >
+              <Cloud className="w-4 h-4" />
+              {syncRoom && syncStatus === 'ok' && (
+                <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#4ADE80] border border-[#09090B]" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSoundEnabled((s) => !s)}
               aria-label="Bật/tắt âm thanh"
               className="p-2 rounded-xl bg-[#202032] text-white arcade-btn cursor-pointer"
@@ -1247,6 +1363,40 @@ export default function App() {
           setEditingTask(null);
         }}
         onSave={handleSaveModal}
+      />
+
+      {/* Cloud & Manual Sync Modal */}
+      <SyncModal
+        isOpen={syncModalOpen}
+        syncRoom={syncRoom}
+        syncStatus={syncStatus}
+        syncError={syncError}
+        onClose={() => setSyncModalOpen(false)}
+        onConnectRoom={(room) => {
+          localStorage.setItem(SYNC_ROOM_KEY, room);
+          setSyncRoom(room);
+          pullStateFromCloud(room, true);
+        }}
+        onDisconnectRoom={() => {
+          localStorage.removeItem(SYNC_ROOM_KEY);
+          setSyncRoom('');
+          setSyncStatus('idle');
+          setSyncError('');
+        }}
+        onSyncNow={() => pullStateFromCloud(syncRoom, true)}
+        onExportCode={() => JSON.stringify({ ...state, soundEnabled })}
+        onImportCode={(raw) => {
+          try {
+            const parsed = JSON.parse(raw);
+            if (!parsed || !Array.isArray(parsed.tasks)) return false;
+            const normalized = normalizeIncomingState({ ...parsed, updatedAt: Date.now() });
+            setState(normalized);
+            setSoundEnabled(normalized.soundEnabled);
+            return true;
+          } catch {
+            return false;
+          }
+        }}
       />
     </div>
   );
