@@ -28,47 +28,125 @@ import TaskModal from './components/TaskModal';
 
 const STORAGE_KEY = 'pepe_quest_state_v2';
 
-// Logical day rolls over at 04:00 AM
+// Local calendar day rolls over at 00:00 midnight
 function getLogicalDateKey(date = new Date()) {
-  const shifted = new Date(date.getTime() - 4 * 60 * 60 * 1000);
-  return shifted.toISOString().slice(0, 10);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
-function createDailyTasksFromTemplates(templates) {
-  return templates.map((tpl) => ({
-    ...tpl,
-    kind: 'daily',
-    status: 'todo', // 'todo' | 'running' | 'paused' | 'done' | 'overtime'
-    remainingSeconds: tpl.durationMinutes * 60,
-    baseRemainingSeconds: tpl.durationMinutes * 60,
-    extraSeconds: 0,
-    baseExtraSeconds: 0,
-    startedAt: null,
-    completedAt: null,
-  }));
+function getPreviousDateKey(dateKey) {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() - 1);
+  return getLogicalDateKey(dt);
+}
+
+function createDailyTasksFromTemplates(templates, carryoverMap = {}, extraCarryoverSeconds = 0) {
+  return templates.map((tpl, idx) => {
+    const taskCarryover = (carryoverMap[tpl.id] || 0) + (idx === 0 ? extraCarryoverSeconds : 0);
+    const totalSeconds = tpl.durationMinutes * 60 + taskCarryover;
+    return {
+      ...tpl,
+      baseDurationMinutes: tpl.durationMinutes,
+      durationMinutes: Math.round(totalSeconds / 60),
+      carryoverSeconds: taskCarryover,
+      kind: 'daily',
+      status: 'todo', // 'todo' | 'running' | 'paused' | 'done' | 'overtime'
+      remainingSeconds: totalSeconds,
+      baseRemainingSeconds: totalSeconds,
+      extraSeconds: 0,
+      baseExtraSeconds: 0,
+      startedAt: null,
+      completedAt: null,
+    };
+  });
 }
 
 function isTimeOverdue(scheduledTime) {
   if (!scheduledTime || !scheduledTime.includes(':')) return false;
   const [h, m] = scheduledTime.split(':').map(Number);
   const now = new Date();
-  if (now.getHours() < 4) return false;
   return now.getHours() * 60 + now.getMinutes() >= h * 60 + m;
 }
 
-function computeStreak(history, todayKey, todayCompletedCount) {
-  let streak = todayCompletedCount > 0 ? 1 : 0;
-  const cursor = new Date(todayKey + 'T12:00:00');
+function isDayAllDailyDone(entry) {
+  if (!entry) return false;
+  if (typeof entry.allDailyDone === 'boolean') return entry.allDailyDone;
+  if (entry.dailyTotalCount > 0) return entry.dailyCompletedCount >= entry.dailyTotalCount;
+  return false;
+}
+
+function computeStreak(history, todayKey, todayAllDailyDone) {
+  let streak = todayAllDailyDone ? 1 : 0;
+  let cursorKey = todayKey;
   for (let i = 1; i <= 365; i++) {
-    cursor.setDate(cursor.getDate() - 1);
-    const key = cursor.toISOString().slice(0, 10);
-    if (history[key] && history[key].completedCount > 0) {
+    cursorKey = getPreviousDateKey(cursorKey);
+    if (isDayAllDailyDone(history[cursorKey])) {
       streak += 1;
     } else {
       break;
     }
   }
   return streak;
+}
+
+function buildDayHistoryEntry(tasks, nowMs = Date.now()) {
+  const dailyTasks = tasks.filter((t) => t.kind !== 'adhoc');
+  const dailyCompletedCount = dailyTasks.filter((t) => t.status === 'done').length;
+  const dailyTotalCount = dailyTasks.length;
+  const completedCount = tasks.filter((t) => t.status === 'done').length;
+  const totalMinutes = tasks.reduce((sum, t) => {
+    const rem = t.status === 'running' ? computeLiveSeconds(t, nowMs) : t.remainingSeconds;
+    const ext = t.status === 'overtime' ? computeLiveSeconds(t, nowMs) : t.extraSeconds || 0;
+    return sum + Math.round((t.durationMinutes * 60 - rem + ext) / 60);
+  }, 0);
+  return {
+    completedCount,
+    dailyCompletedCount,
+    dailyTotalCount,
+    allDailyDone: dailyTotalCount > 0 && dailyCompletedCount >= dailyTotalCount,
+    totalMinutes,
+  };
+}
+
+function rolloverDayState(prevTasks, templates, prevDateKey, history, nowMs = Date.now()) {
+  const { updated: reconciled } = reconcileElapsedOnTasks(prevTasks, nowMs);
+  const templateIds = new Set(templates.map((tpl) => tpl.id));
+  const carryoverMap = {};
+  let extraCarryoverSeconds = 0;
+
+  for (const t of reconciled) {
+    if (t.kind !== 'adhoc' && t.status !== 'done') {
+      const rem = Math.max(0, t.remainingSeconds || 0);
+      if (rem > 0) {
+        if (templateIds.has(t.id)) {
+          carryoverMap[t.id] = (carryoverMap[t.id] || 0) + rem;
+        } else {
+          extraCarryoverSeconds += rem;
+        }
+      }
+    }
+  }
+
+  // Keep ALL adhoc tasks (both unfinished and done) so user sees what is already completed
+  const persistentAdhoc = reconciled
+    .filter((t) => t.kind === 'adhoc')
+    .map((t) =>
+      t.status === 'running' || t.status === 'overtime'
+        ? { ...t, status: t.status === 'overtime' ? 'done' : 'paused', startedAt: null }
+        : t
+    );
+
+  const nextHistory = prevDateKey
+    ? { ...history, [prevDateKey]: buildDayHistoryEntry(reconciled, nowMs) }
+    : history;
+
+  return {
+    tasks: [...createDailyTasksFromTemplates(templates, carryoverMap, extraCarryoverSeconds), ...persistentAdhoc],
+    history: nextHistory,
+  };
 }
 
 function computeLiveSeconds(task, nowMs = Date.now()) {
@@ -161,24 +239,18 @@ function loadInitialState() {
         };
       }
 
-      // New logical day (past 4:00 AM): reset daily tasks, keep unfinished adhoc tasks!
+      // New day (past 00:00 midnight): roll over remaining daily time & keep all adhoc tasks
       const prevTasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
-      const unfinishedAdhoc = prevTasks
-        .filter((t) => t.kind === 'adhoc' && t.status !== 'done')
-        .map((t) => ({ ...t, status: t.status === 'running' ? 'paused' : t.status, startedAt: null }));
-
-      const completedAdhocToday = prevTasks
-        .filter((t) => t.kind === 'adhoc' && t.status === 'done')
-        .map((t) => ({ title: t.title, icon: t.icon, dateKey: parsed.dateKey || todayKey }));
+      const rolled = rolloverDayState(prevTasks, templates, parsed.dateKey, history, Date.now());
 
       return {
         dateKey: todayKey,
         shift,
         templates,
-        tasks: [...createDailyTasksFromTemplates(templates), ...unfinishedAdhoc],
-        history,
+        tasks: rolled.tasks,
+        history: rolled.history,
         passionStats,
-        adhocLog: [...completedAdhocToday, ...adhocLog].slice(0, 50),
+        adhocLog,
         soundEnabled,
       };
     }
@@ -255,24 +327,21 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', syncOnVisible);
   }, [soundEnabled]);
 
-  // Check 4:00 AM day rollover every minute
+  // Check 00:00 midnight day rollover every 15 seconds
   useEffect(() => {
     const id = setInterval(() => {
       const currentKey = getLogicalDateKey();
       setState((prev) => {
         if (prev.dateKey === currentKey) return prev;
-        const unfinishedAdhoc = prev.tasks.filter((t) => t.kind === 'adhoc' && t.status !== 'done');
-        const doneAdhoc = prev.tasks
-          .filter((t) => t.kind === 'adhoc' && t.status === 'done')
-          .map((t) => ({ title: t.title, icon: t.icon, dateKey: prev.dateKey }));
+        const rolled = rolloverDayState(prev.tasks, prev.templates, prev.dateKey, prev.history, Date.now());
         return {
           ...prev,
           dateKey: currentKey,
-          tasks: [...createDailyTasksFromTemplates(prev.templates), ...unfinishedAdhoc],
-          adhocLog: [...doneAdhoc, ...(prev.adhocLog || [])].slice(0, 50),
+          tasks: rolled.tasks,
+          history: rolled.history,
         };
       });
-    }, 60000);
+    }, 15000);
     return () => clearInterval(id);
   }, []);
 
@@ -330,12 +399,6 @@ export default function App() {
                   }
                 : t
             );
-            const doneCount = nextTasks.filter((t) => t.status === 'done').length;
-            const totalMins = nextTasks.reduce(
-              (sum, t) =>
-                sum + Math.round((t.durationMinutes * 60 - t.remainingSeconds + (t.extraSeconds || 0)) / 60),
-              0
-            );
             const nextPassion = target
               ? buildPassionDelta(prev.passionStats || {}, target, target.durationMinutes, 0)
               : prev.passionStats;
@@ -346,7 +409,7 @@ export default function App() {
               passionStats: nextPassion,
               history: {
                 ...prev.history,
-                [prev.dateKey]: { completedCount: doneCount, totalMinutes: totalMins },
+                [prev.dateKey]: buildDayHistoryEntry(nextTasks, now),
               },
             };
           });
@@ -486,19 +549,13 @@ export default function App() {
           startedAt: null,
         };
       });
-      const doneCount = nextTasks.filter((t) => t.status === 'done').length;
-      const totalMins = nextTasks.reduce(
-        (sum, t) =>
-          sum + Math.round((t.durationMinutes * 60 - t.remainingSeconds + (t.extraSeconds || 0)) / 60),
-        0
-      );
       return {
         ...prev,
         tasks: nextTasks,
         passionStats: nextPassion,
         history: {
           ...prev.history,
-          [prev.dateKey]: { completedCount: doneCount, totalMinutes: totalMins },
+          [prev.dateKey]: buildDayHistoryEntry(nextTasks, now),
         },
       };
     });
@@ -567,20 +624,13 @@ export default function App() {
             }
           : t
       );
-      const doneCount = nextTasks.filter((t) => t.status === 'done').length;
-      const totalMins = nextTasks.reduce(
-        (sum, t) =>
-          sum + Math.round((t.durationMinutes * 60 - t.remainingSeconds + (t.extraSeconds || 0)) / 60),
-        0
-      );
-
       return {
         ...prev,
         tasks: nextTasks,
         passionStats: nextPassion,
         history: {
           ...prev.history,
-          [prev.dateKey]: { completedCount: doneCount, totalMinutes: totalMins },
+          [prev.dateKey]: buildDayHistoryEntry(nextTasks, now),
         },
       };
     });
@@ -588,9 +638,8 @@ export default function App() {
 
   const handleReopenTask = (taskId) => {
     arcadeSfx.click(soundEnabled);
-    setState((prev) => ({
-      ...prev,
-      tasks: prev.tasks.map((t) =>
+    setState((prev) => {
+      const nextTasks = prev.tasks.map((t) =>
         t.id === taskId
           ? {
               ...t,
@@ -601,17 +650,47 @@ export default function App() {
               completedAt: null,
             }
           : t
-      ),
-    }));
+      );
+      return {
+        ...prev,
+        tasks: nextTasks,
+        history: {
+          ...prev.history,
+          [prev.dateKey]: buildDayHistoryEntry(nextTasks),
+        },
+      };
+    });
   };
 
   const handleDeleteTask = (taskId) => {
     arcadeSfx.remove(soundEnabled);
-    setState((prev) => ({
-      ...prev,
-      templates: prev.templates.filter((tpl) => tpl.id !== taskId),
-      tasks: prev.tasks.filter((t) => t.id !== taskId),
-    }));
+    setState((prev) => {
+      const nextTasks = prev.tasks.filter((t) => t.id !== taskId);
+      return {
+        ...prev,
+        templates: prev.templates.filter((tpl) => tpl.id !== taskId),
+        tasks: nextTasks,
+        history: {
+          ...prev.history,
+          [prev.dateKey]: buildDayHistoryEntry(nextTasks),
+        },
+      };
+    });
+  };
+
+  const handleClearDoneAdhoc = () => {
+    arcadeSfx.remove(soundEnabled);
+    setState((prev) => {
+      const doneAdhoc = prev.tasks
+        .filter((t) => t.kind === 'adhoc' && t.status === 'done')
+        .map((t) => ({ title: t.title, icon: t.icon, dateKey: prev.dateKey }));
+      const nextTasks = prev.tasks.filter((t) => !(t.kind === 'adhoc' && t.status === 'done'));
+      return {
+        ...prev,
+        tasks: nextTasks,
+        adhocLog: [...doneAdhoc, ...(prev.adhocLog || [])].slice(0, 50),
+      };
+    });
   };
 
   const handleSaveModal = (formData) => {
@@ -686,18 +765,25 @@ export default function App() {
     };
     setState((prev) => ({ ...prev, tasks: [newTask, ...prev.tasks] }));
     setQuickAdhocTitle('');
-    setCustomQuote('Đã ghi việc phát sinh vào mục riêng rồi nha! Xong nhớ tích ✅');
+    setCustomQuote('Đã ghi việc cần làm vào danh sách rồi nha! Xong nhớ tích ✅');
   };
 
   const handleResetToday = () => {
     arcadeSfx.frog(soundEnabled);
-    setState((prev) => ({
-      ...prev,
-      tasks: [
+    setState((prev) => {
+      const nextTasks = [
         ...createDailyTasksFromTemplates(prev.templates),
         ...prev.tasks.filter((t) => t.kind === 'adhoc'),
-      ],
-    }));
+      ];
+      return {
+        ...prev,
+        tasks: nextTasks,
+        history: {
+          ...prev.history,
+          [prev.dateKey]: buildDayHistoryEntry(nextTasks),
+        },
+      };
+    });
     setCustomQuote('Làm mới lịch cố định hôm nay rồi đó, chiến lại từ đầu nào! 🐸');
   };
 
@@ -758,8 +844,14 @@ export default function App() {
   );
 
   const pausedCount = state.tasks.filter((t) => t.status === 'paused').length;
-  const doneCount = state.tasks.filter((t) => t.status === 'done').length;
-  const allDone = state.tasks.length > 0 && doneCount === state.tasks.length;
+  const dailyDoneCount = dailyTasks.filter((t) => t.status === 'done').length;
+  const allDailyDone = dailyTasks.length > 0 && dailyDoneCount === dailyTasks.length;
+  const totalCarryoverMinutes = dailyTasks.reduce(
+    (sum, t) => sum + Math.round((t.carryoverSeconds || 0) / 60),
+    0
+  );
+  const doneAdhocCount = adhocTasks.filter((t) => t.status === 'done').length;
+  const allDone = allDailyDone;
 
   const pepeMood =
     manualMood ||
@@ -810,7 +902,7 @@ export default function App() {
     const ext = t.status === 'overtime' ? computeLiveSeconds(t, nowTick) : t.extraSeconds || 0;
     return sum + Math.round((t.durationMinutes * 60 - rem + ext) / 60);
   }, 0);
-  const currentStreak = computeStreak(state.history, state.dateKey, doneCount);
+  const currentStreak = computeStreak(state.history, state.dateKey, allDailyDone);
 
   return (
     <div className="relative min-h-dvh pb-24">
@@ -908,11 +1000,11 @@ export default function App() {
               )}
             </AnimatePresence>
 
-            {/* SECTION 1: Lịch cố định hàng ngày */}
+            {/* SECTION 1: 3 Nhiệm vụ chính hàng ngày */}
             <section className="space-y-3">
               <div className="flex items-center justify-between">
                 <div className="text-xs font-black uppercase tracking-wider text-[#FFE600]">
-                  Lịch cố định hàng ngày ({dailyTasks.filter((t) => t.status === 'done').length}/{dailyTasks.length})
+                  3 Nhiệm vụ chính ({dailyDoneCount}/{dailyTasks.length}) • Đủ mới giữ chuỗi 🔥
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -940,6 +1032,13 @@ export default function App() {
                 </div>
               </div>
 
+              {totalCarryoverMinutes > 0 && (
+                <div className="rounded-xl bg-[#FF5757]/15 border-2 border-[#FF5757] px-3 py-2 text-xs font-bold text-[#FF9F1C] flex items-center justify-between">
+                  <span>⏳ Nợ hôm qua cộng dồn (qua 0h):</span>
+                  <span className="font-mono-timer font-black text-white">+{totalCarryoverMinutes} phút</span>
+                </div>
+              )}
+
               <motion.div layout className="space-y-3">
                 <AnimatePresence>
                   {dailyTasks.map((task) => (
@@ -965,25 +1064,36 @@ export default function App() {
               </motion.div>
             </section>
 
-            {/* SECTION 2: Việc cần làm trong ngày (Ghi riêng) */}
+            {/* SECTION 2: Việc cần làm (Hiện tới khi xong) */}
             <section className="space-y-3 pt-2 border-t-2 border-dashed border-zinc-700/80">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div className="text-xs font-black uppercase tracking-wider text-[#38BDF8]">
-                  Việc cần làm hôm nay (Ghi riêng • {adhocTasks.filter((t) => t.status === 'done').length}/{adhocTasks.length})
+                  Việc cần làm ({doneAdhocCount}/{adhocTasks.length} xong)
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    arcadeSfx.click(soundEnabled);
-                    setModalKind('adhoc');
-                    setEditingTask(null);
-                    setModalOpen(true);
-                  }}
-                  className="arcade-btn inline-flex items-center gap-1 rounded-xl bg-[#38BDF8] text-black px-2.5 py-1.5 text-xs font-black cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 stroke-[3]" />
-                  Chi tiết
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {doneAdhocCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleClearDoneAdhoc}
+                      className="arcade-btn inline-flex items-center gap-1 rounded-xl bg-[#202032] text-zinc-300 px-2.5 py-1.5 text-xs font-bold cursor-pointer"
+                    >
+                      Dọn đã xong
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      arcadeSfx.click(soundEnabled);
+                      setModalKind('adhoc');
+                      setEditingTask(null);
+                      setModalOpen(true);
+                    }}
+                    className="arcade-btn inline-flex items-center gap-1 rounded-xl bg-[#38BDF8] text-black px-2.5 py-1.5 text-xs font-black cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 stroke-[3]" />
+                    Chi tiết
+                  </button>
+                </div>
               </div>
 
               {/* Quick inline add */}
@@ -992,7 +1102,7 @@ export default function App() {
                   type="text"
                   value={quickAdhocTitle}
                   onChange={(e) => setQuickAdhocTitle(e.target.value)}
-                  placeholder="Ghi nhanh việc phát sinh hôm nay..."
+                  placeholder="Ghi nhanh việc cần làm (sẽ giữ tới khi xong)..."
                   className="flex-1 rounded-xl bg-[#1A1A28] px-3 py-2 text-xs font-bold text-white border-2 border-[#09090B] focus:outline-none focus:border-[#38BDF8]"
                 />
                 <button
@@ -1029,7 +1139,7 @@ export default function App() {
 
               {adhocTasks.length === 0 && (
                 <div className="rounded-xl bg-[#1A1A28]/80 p-3 text-center border-2 border-[#09090B] text-xs text-zinc-400 font-semibold">
-                  Chưa có việc phát sinh nào. Ghi nhanh ở ô trên nếu nay có kèo lẻ nhé bro!
+                  Chưa có việc cần làm nào. Ghi nhanh ở ô trên, làm xong đánh dấu ✅ sẽ vẫn giữ lại để bro dễ theo dõi!
                 </div>
               )}
             </section>

@@ -8,13 +8,15 @@ export default function StatsView({
   passionStats = {},
   adhocLog = [],
 }) {
-  // Build last 7 days list
+  // Build last 7 days list (local calendar date, 00:00 midnight boundary)
   const days = [];
   for (let i = 6; i >= 0; i--) {
     const d = new Date();
-    d.setHours(d.getHours() - 4); // 4AM logical boundary
     d.setDate(d.getDate() - i);
-    const key = d.toISOString().slice(0, 10);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const dayNum = String(d.getDate()).padStart(2, '0');
+    const key = `${y}-${m}-${dayNum}`;
     const label = i === 0 ? 'Nay' : `${d.getDate()}/${d.getMonth() + 1}`;
     const entry = history[key] || { totalMinutes: 0, completedCount: 0 };
     const mins = i === 0 ? Math.max(todayMinutes, entry.totalMinutes || 0) : entry.totalMinutes || 0;
@@ -46,7 +48,7 @@ export default function StatsView({
             {currentStreak} <span className="text-base">ngày</span>
           </div>
           <p className="text-[11px] font-bold opacity-80 mt-0.5">
-            Xong ít nhất 1 việc/ngày
+            Đủ 3 nhiệm vụ chính/ngày
           </p>
         </div>
 
@@ -116,7 +118,7 @@ export default function StatsView({
             <Trophy className="w-4 h-4" />
             Phong độ 7 ngày gần nhất
           </h3>
-          <span className="text-[11px] font-bold text-zinc-400">Reset 04:00 sáng</span>
+          <span className="text-[11px] font-bold text-zinc-400">Reset 00:00 đêm</span>
         </div>
 
         <div className="flex items-end justify-between gap-2 h-36 pt-4">

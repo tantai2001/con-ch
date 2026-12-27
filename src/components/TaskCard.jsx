@@ -110,6 +110,12 @@ export default function TaskCard({
                 <Flame className="w-3 h-3 fill-black" /> +{extraMins}p cày thêm
               </span>
             )}
+
+            {task.carryoverSeconds > 0 && !isDone && (
+              <span className="inline-flex items-center gap-1 rounded-md bg-[#FF5757] px-2 py-0.5 text-[11px] font-black text-white border border-[#09090B]">
+                +{Math.round(task.carryoverSeconds / 60)}p nợ hôm qua
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
