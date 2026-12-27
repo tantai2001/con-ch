@@ -1011,7 +1011,7 @@ export default function App() {
 
       <div className="relative z-10 mx-auto max-w-md px-3.5 pt-4 space-y-4">
         {/* Top Arcade Header */}
-        <header className="flex items-center justify-between gap-2">
+        <header className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div className="inline-flex items-center gap-1.5 rounded-lg bg-[#FFE600] text-black px-2.5 py-0.5 text-[11px] font-black uppercase border-2 border-[#09090B]">
               Pepe Quest
@@ -1021,7 +1021,7 @@ export default function App() {
             </h1>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             <button
               type="button"
               onClick={() => handleToggleBgMusic(bgMode === 'off' ? 'lofi' : 'off')}
